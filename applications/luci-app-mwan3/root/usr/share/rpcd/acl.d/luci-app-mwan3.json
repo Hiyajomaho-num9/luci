@@ -8,7 +8,21 @@
 			"file": {
 				"/usr/sbin/mwan3 status": [
 					"exec"
-				],
+				]
+			},
+			"ubus": {
+				"mwan3": [
+					"status",
+					"nftset_info",
+					"nftset_members",
+					"nftset_elements",
+					"resolve_host",
+					"routing_health"
+				]
+			}
+		},
+		"write": {
+			"file": {
 				"/usr/libexec/luci-mwan3 diag gateway *": [
 					"exec"
 				],
@@ -23,6 +37,15 @@
 				],
 				"/usr/sbin/mwan3 internal ipv4": [
 					"exec"
+				],
+				"/usr/sbin/mwan3 internal ipv6": [
+					"exec"
+				],
+				"/usr/sbin/mwan3 ifup *": [
+					"exec"
+				],
+				"/usr/sbin/mwan3 ifdown *": [
+					"exec"
 				]
 			},
 			"ubus": {
@@ -30,20 +53,9 @@
 					"exec"
 				],
 				"mwan3": [
-					"status"
-				]
-			},
-			"uci": [
-				"mwan3"
-			]
-		},
-		"write": {
-			"file": {
-				"/usr/sbin/mwan3 ifup *": [
-					"exec"
-				],
-				"/usr/sbin/mwan3 ifdown *": [
-					"exec"
+					"nftset_flush",
+					"nftset_reload",
+					"nftset_resolve"
 				]
 			}
 		}
@@ -55,23 +67,62 @@
 				"exec"
 			],
 			"file": {
-				"/etc/mwan3.user": [
-					"read"
+				"/usr/bin/httping": [
+					"list"
 				],
-				"/usr/libexec/luci-mwan3 ipset dump": [
+				"/usr/bin/nping": [
+					"list"
+				],
+				"/usr/bin/arping": [
+					"list"
+				],
+				"/usr/libexec/luci-mwan3 nftset dump": [
 					"exec"
 				]
 			},
 			"ubus": {
 				"file": [
-					"read",
 					"stat"
+				],
+				"mwan3": [
+					"status",
+					"nftset_info",
+					"nftset_members",
+					"nftset_elements",
+					"resolve_host"
 				]
 			},
 			"uci": [
 				"mwan3",
 				"network"
 			]
+		},
+		"write": {
+			"ubus": {
+				"mwan3": [
+					"nftset_flush",
+					"nftset_reload",
+					"nftset_resolve"
+				]
+			},
+			"uci": [
+				"mwan3"
+			]
+		}
+	},
+	"luci-app-mwan3-notify": {
+		"description": "Grant access to edit the mwan3.user hotplug hook",
+		"read": {
+			"file": {
+				"/etc/mwan3.user": [
+					"read"
+				]
+			},
+			"ubus": {
+				"file": [
+					"read"
+				]
+			}
 		},
 		"write": {
 			"file": {
@@ -81,12 +132,10 @@
 			},
 			"ubus": {
 				"file": [
-					"write"
+					"write",
+					"remove"
 				]
-			},
-			"uci": [
-				"mwan3"
-			]
+			}
 		}
 	}
 }
