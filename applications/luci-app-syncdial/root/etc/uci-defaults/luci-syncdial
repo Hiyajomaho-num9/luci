@@ -1,12 +1,8 @@
 #!/bin/sh
 touch /etc/config/syncdial
-
-uci -q batch <<-EOF >/dev/null
-	delete ucitrack.@syncdial[-1]
-	add ucitrack syncdial
-	set ucitrack.@syncdial[-1].exec='/bin/genwancfg'
-	commit ucitrack
-EOF
-
-rm -f /tmp/luci-indexcache
+[ -x /etc/init.d/syncdial ] && {
+	/etc/init.d/syncdial enable >/dev/null 2>&1 || true
+	/etc/init.d/syncdial start >/dev/null 2>&1 || true
+}
+rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache/*
 exit 0

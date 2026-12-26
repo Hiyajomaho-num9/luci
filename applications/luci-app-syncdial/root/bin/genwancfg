@@ -1,278 +1,411 @@
 #!/bin/sh
-#macvlan及PPPoE拨号接口配置批量自动生成脚本
-#Copyright (C) 2016
+# ZWRT ZX279133/ZX279132 NPU-compatible macvlan multi-dial generator
+# Supports netifd macvlan ifname+macaddr, staggered anti-62005000 dial, wan6 @vwan1, cron watchdog, and dl12345/mwan3
+
 . /lib/functions.sh
 
-#检测IP列表
-chk_ip_list="www.baidu.com 114.114.114.114 119.29.29.29"
-origfirewall=$(uci get firewall.@zone[1].network)
-backupdev=$(uci get syncdial.config.devbackup)
-norun=$(echo $origfirewall|grep vwan)
-nomwan=$(uci get syncdial.config.nomwan)
-wanselect=$(uci get syncdial.config.wanselect)
-wannum=$(uci get syncdial.config.wannum)
-oldframe=$(uci get syncdial.config.old_frame)
-bindwan=$(uci -q get syncdial.config.bindwan)
+CHK_IP_LIST="223.5.5.5 119.29.29.29"
 
-dial_type=$(uci get syncdial.config.dial_type)
-[ "$dial_type" -eq 2 ] && {
-	wanselect2=$(uci get syncdial.config.wanselect2)
-	[ $? -ne 0 ] && {
-		logger -t Syncppp  "You must select another pppoe interface ! 启用双线多拨必须同时选择第二个外网接口！"
-		return 0
-	}
+LOCKDIR="/var/lock/genwancfg.lock"
+if ! mkdir "$LOCKDIR" 2>/dev/null; then
+	logger -t syncdial "genwancfg already running; skipping duplicate trigger."
+	exit 0
+fi
+trap 'rmdir "$LOCKDIR" 2>/dev/null || true' EXIT INT TERM
 
-	wannum2=$(uci get syncdial.config.wannum2)
-	[ $? -ne 0 ] && {
-		logger -t Syncppp  "When dualdial is enabled, the number of the second virtual WAN cannot be blank! 启用双线多拨时第二个虚拟WAN接口数不能为空！"
-		return 0
-	}
-	bindwan2=$(uci -q get syncdial.config.bindwan2)
+log_msg() {
+	logger -t syncdial "$*"
 }
 
-#添加MWAN负载均衡相关配置
-#$1:接口名称
-mwan_cfg_add() {
-	#gen mwan3_interface
-	uci set mwan3.${1}=interface
-	uci set mwan3.${1}.enabled=1
-	uci set mwan3.${1}.count=2
-	uci set mwan3.${1}.timeout=2
-	uci set mwan3.${1}.interval=5
-	uci set mwan3.${1}.down=4
-	uci set mwan3.${1}.up=1
-	for i in $chk_ip_list
-	do
-		uci add_list mwan3.${1}.track_ip="$i"
-	done
-	uci set mwan3.${1}.reliability=1
-	uci set mwan3.${1}.initial_state=online
-	uci set mwan3.${1}.family=ipv4
-	uci set mwan3.${1}.track_method=ping
-	uci set mwan3.${1}.size=56
-	uci set mwan3.${1}.failure_interval=5
-	uci set mwan3.${1}.recovery_interval=5
-	uci set mwan3.${1}.flush_conntrack=never
-	#gen mwan3_member
-	uci set mwan3.${1}_m1_w1=member
-	uci set mwan3.${1}_m1_w1.interface=${1}
-	uci set mwan3.${1}_m1_w1.metric=1
-	uci set mwan3.${1}_m1_w1.weight=1
-	#gen mwan3_policy
-	uci add_list mwan3.balanced.use_member=${1}_m1_w1
-}
-
-#删除MWAN负载均衡相关配置
-#$1:接口名称
-mwan_cfg_del() {
-	uci del mwan3.${1}
-	uci del mwan3.${1}_m1_w1
-	uci del_list mwan3.balanced.use_member=${1}_m1_w1
-}
-
-#添加macvlan设备
-#$1:设虚拟备名称 $2:原始设备名称
-macvlan_dev_add() {
-	uci set network.macvlandev_${1}=device
-	uci set network.macvlandev_${1}.name=${1}
-	uci set network.macvlandev_${1}.device=${2}
-	uci set network.macvlandev_${1}.type=macvlan
-}
-
-#添加PPPoE接口
-#$1:接口名称 $2:设备名称 $3:账户 $4:密码 $5:网关跃点
-pppoe_if_add() {
-	#gen vwan macaddr
-	NEW_MACADDR=$(openssl rand -hex 6 | sed 's/\(..\)/\1:/g; s/.$//')
-	#gen wan if
-	uci set network.${1}=interface
-	uci set network.${1}.device=${3}
-	uci set network.${1}.proto=pppoe
-	uci set network.${1}.username=${4}
-	uci set network.${1}.password=${5}
-	uci set network.${1}.metric=${2}
-	uci set network.${1}.macaddr=$NEW_MACADDR
-	#gen firewall
-	uci add_list firewall.@zone[1].network=${1}
-}
-
-
-orig_firewall_add() {
-	need_del_rule=`uci -q get firewall.@zone[1].network | awk -F"'" '{print $2}'`
-	uci del_list firewall.@zone[1].network="$need_del_rule"
-	for k in $( seq 1 250 )
-	do
-		origdev=$(echo $origfirewall | cut -d " " -f$k)
-		if [ -z "$origdev" ]; then
-			break
-		fi
-		[ -z "$(uci get firewall.@zone[1].network | grep -w $origdev)" ] && uci add_list firewall.@zone[1].network=$origdev
-	done
-}
-
-apply_cfg() {
-	uci commit
-	#/etc/init.d/network restart &
-	logger -t Syncppp  "Apply syncdial configuaration."
-	ifup wan &
-	killall pppconnectcheck
-}
-
-general_config_load() {
-	config_load 'syncdial'
-	config_get_bool enabled 'config' 'enabled'
-	config_get_bool old_frame 'config' 'old_frame'
-	congig_get_bool dial_type 'config' 'dial_type'
-
-	if [ "$enabled" -eq 0 ]; then
-		if [ "$old_frame" -eq 1 ]; then
-			mwan_cfg_add $wanselect
-			if [ "$dial_type" -eq 2 ]; then
-				mwan_cfg_add $wanselect2
-			fi
-		fi
-		echo "Disabled.Exit now."
-		apply_cfg
-		exit 1
+sync_cron_watchdog() {
+	local on="$1"
+	mkdir -p /etc/crontabs
+	touch /etc/crontabs/root
+	sed -i '\|/bin/pppconnectcheck|d' /etc/crontabs/root
+	if [ "$on" = "1" ]; then
+		echo "*/2 * * * * /bin/pppconnectcheck" >> /etc/crontabs/root
 	fi
-  
-	config_load 'network'
-	config_get pppoe_user $wanselect 'username'
-	config_get pppoe_password $wanselect 'password'
-	pppoe_device=$(uci get network.$wanselect.device)
-	[ "$dial_type" -eq 2 ] && {
-		config_get pppoe_user2 $wanselect2 'username'
-		config_get pppoe_password2 $wanselect2 'password'
-		pppoe_device2=$(uci get network.$wanselect2.device)
-	}
-
+	/etc/init.d/cron reload >/dev/null 2>&1 || /etc/init.d/cron restart >/dev/null 2>&1 || true
 }
 
-check_remove_device() {
-	local devcfg=${1}
-	[ ${devcfg::11} == 'macvlandev_' ] && uci del network.${devcfg}
+find_wan_zone() {
+	local z n m fallback=""
+	for z in $(uci -q show firewall | sed -n 's/^firewall\.\([^.=]*\)=zone$/\1/p'); do
+		n=$(uci -q get "firewall.${z}.name")
+		if [ "$n" = "wan" ]; then
+			printf '%s' "$z"
+			return 0
+		fi
+		m=$(uci -q get "firewall.${z}.masq")
+		case "$n" in
+			zte_iptv*|iptv*) ;;
+			*) [ -z "$fallback" ] && [ "$m" = "1" ] && fallback="$z" ;;
+		esac
+	done
+	printf '%s' "${fallback:-@zone[1]}"
 }
 
-check_remove_interface() {
-	local ifcfg=${1}
-	[ ${ifcfg::4} == 'vwan' ] && {
-		uci del network.${ifcfg}
-		uci del_list firewall.@zone[1].network=${ifcfg}
-		[ "$nomwan" -ne 1 ] && mwan_cfg_del ${ifcfg} 
-	}
-	uci set firewall.@zone[1].network="$backupdev"
-}
-
-general_config_remove() {
-	config_load network
-	config_foreach check_remove_device 'device'
-	config_foreach check_remove_interface 'interface'
-	all_macvlans=`ip link show |grep macvlan | awk -F":" '{print $2}' | awk -F"@" '{print $1}'`
-	[ -n "$all_macvlans" ] && {
-		for macvlan in $all_macvlans
-		do
-			ip link delete $macvlan
-		done
-	}
-	[ "$(uci get network.$wanselect.proto)" == "none" ] && {
-		uci set network.$wanselect.proto=pppoe
-	}
-
-	if [ "$oldframe" -eq 0 ]; then
-		[ "$wanselect" != "$(echo $(uci get syncdial.config.devbackup)| cut -d " " -f1)" ] && \
-		[ "$wanselect" != "$(echo $(uci get syncdial.config.devbackup)| cut -d " " -f2)" ] && \
-			[ "$nomwan" -ne 1 ] && mwan_cfg_del $wanselect
+ensure_mac_prefix() {
+	local pfx
+	pfx=$(uci -q get syncdial.config.mac_prefix)
+	case "$pfx" in
+		02:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F])
+			printf '%s' "$pfx"
+			return 0
+			;;
+	esac
+	if command -v openssl >/dev/null 2>&1; then
+		pfx="02:$(openssl rand -hex 4 | sed 's/\(..\)/\1:/g; s/:$//')"
 	else
-		[ "$nomwan" -ne 1 ] && mwan_cfg_del $wanselect
+		pfx="02:$(hexdump -n 4 -e '4/1 "%02x:"' /dev/urandom | sed 's/:$//')"
 	fi
-
-	[ "$dial_type" -eq 2 ] && {
-		[ $(uci get network.$wanselect2.proto) == "none" ] && {
-			uci set network.$wanselect2.proto=pppoe
-		}
-		
-		if [ "$oldframe" -eq 0 ]; then
-			[ "$wanselect2" != "$(echo $(uci get syncdial.config.devbackup)| cut -d " " -f1)" ] && \
-			[ "$wanselect2" != "$(echo $(uci get syncdial.config.devbackup)| cut -d " " -f2)" ] && \
-				[ "$nomwan" -ne 1 ] && mwan_cfg_del $wanselect2
-		else
-			[ "$nomwan" -ne 1 ] && mwan_cfg_del $wanselect2
-		fi
-	}
+	uci set "syncdial.config.mac_prefix=${pfx}"
+	printf '%s' "$pfx"
 }
 
-
-[ -z "$norun" ] && uci set syncdial.config.devbackup="$origfirewall" && uci commit syncdial
-general_config_remove
-general_config_load
-
-uci set network.$wanselect.metric=40
-if [ "$wannum" -gt 0 ]; then
-	[ "$old_frame" -eq 1 ] && {
-		uci set network.$wanselect.proto=none
-		device=$(uci get network.$wanselect.device)
-		for i in $(seq 1 $wannum)
-		do
-			ip link add link $device name macvlan$i type macvlan
-			ifconfig macvlan$i hw ether $(echo $(cat /sys/class/net/$device/address|awk -F ":" '{print $1":"$2":"$3":"$4":"$5":" }')$(echo "" | awk -F ":" '{printf("%X\n", 16+i);}' i=$i))
-			ifconfig macvlan$i up
-		done
-	}
-	[ "$wanselect" != "$(echo $(uci get syncdial.config.devbackup)| cut -d " " -f1)" ] && \
-		[ "$wanselect" != "$(echo $(uci get syncdial.config.devbackup)| cut -d " " -f2)" ] && \
-			[ "$old_frame" -eq 0 -a "$nomwan" -ne 1 ] && mwan_cfg_add $wanselect
-	
-	
-	for i in $(seq 1 $wannum)
-	do
-		[ "$old_frame" -eq 0 ] && macvlan_dev_add macvlan$i $pppoe_device
-		if [ "$bindwan" != "" -a "$bindwan" == "1" ]; then
-			pppoe_if_add vwan$i $((40+$i)) $pppoe_device $pppoe_user $pppoe_password 
-		else
-			pppoe_if_add vwan$i $((40+$i)) macvlan$i $pppoe_user $pppoe_password 
-		fi
-		[ "$nomwan" -ne 1 ] && mwan_cfg_add vwan$i $((40+$i))
+fw_zone_del_net() {
+	local zone="$1" target="$2" cur tok
+	cur=$(uci -q get "firewall.${zone}.network")
+	[ -n "$cur" ] || return 0
+	uci -q delete "firewall.${zone}.network"
+	for tok in $cur; do
+		[ "$tok" = "$target" ] && continue
+		uci add_list "firewall.${zone}.network=${tok}"
 	done
-else
-	[ "$nomwan" -ne 1 ] && mwan_cfg_add $wanselect
+}
+
+fw_zone_add_net() {
+	local zone="$1" target="$2" cur tok
+	[ -n "$target" ] || return 0
+	cur=$(uci -q get "firewall.${zone}.network")
+	for tok in $cur; do
+		[ "$tok" = "$target" ] && return 0
+	done
+	uci add_list "firewall.${zone}.network=${target}"
+}
+
+mwan_cfg_del() {
+	local ifc="$1"
+	[ -n "$ifc" ] || return 0
+	uci -q delete "mwan3.${ifc}"
+	uci -q delete "mwan3.${ifc}_m1_w1"
+	uci -q delete "mwan3.${ifc}_w1"
+	uci -q del_list "mwan3.balanced.use_member=${ifc}_m1_w1"
+	uci -q del_list "mwan3.balanced.use_member=${ifc}_w1"
+}
+
+mwan_cfg_add() {
+	local ifc="$1" ip
+	mwan_cfg_del "$ifc"
+	uci set "mwan3.${ifc}=interface"
+	uci set "mwan3.${ifc}.enabled=1"
+	uci set "mwan3.${ifc}.family=ipv4"
+	for ip in $CHK_IP_LIST; do
+		uci add_list "mwan3.${ifc}.track_ip=${ip}"
+	done
+	uci set "mwan3.${ifc}_w1=member"
+	uci set "mwan3.${ifc}_w1.interface=${ifc}"
+	uci set "mwan3.${ifc}_w1.metric=1"
+	uci set "mwan3.${ifc}_w1.weight=1"
+	uci -q get mwan3.balanced >/dev/null || uci set mwan3.balanced=policy
+	uci add_list "mwan3.balanced.use_member=${ifc}_w1"
+	uci set mwan3.balanced.last_resort='default'
+}
+
+mwan_prepare_policy() {
+	local s
+	for s in wan wan6 wanb wanb6 	         wan_m1_w3 wan_m2_w3 wanb_m1_w2 wanb_m1_w3 wanb_m2_w2 	         wan6_m1_w3 wan6_m2_w3 wanb6_m1_w2 wanb6_m1_w3 wanb6_m2_w2 	         wan_m1_w1 wan2_m1_w1 wan_w1 wan2_w1 	         wan_only wanb_only wan_wanb wanb_wan 	         default_rule_v4 default_rule_v6; do
+		uci -q delete "mwan3.${s}"
+	done
+	uci set mwan3.balanced=policy
+	uci -q delete mwan3.balanced.use_member
+	uci set mwan3.balanced.last_resort='default'
+
+	uci set mwan3.https=rule
+	uci -q delete mwan3.https.enabled
+	uci set mwan3.https.proto='tcp'
+	uci set mwan3.https.dest_port='443'
+	uci set mwan3.https.sticky='1'
+	uci set mwan3.https.timeout='1800'
+	uci set mwan3.https.use_policy='balanced'
+
+	uci set mwan3.default_v4=rule
+	uci -q delete mwan3.default_v4.enabled
+	uci set mwan3.default_v4.family='ipv4'
+	uci set mwan3.default_v4.dest_ip='0.0.0.0/0'
+	uci set mwan3.default_v4.use_policy='balanced'
+}
+
+cleanup_vwan_all() {
+	local sec
+	for sec in $(uci -q show network | sed -n 's/^network\.\(vwan[0-9][0-9]*\)=interface$/\1/p'); do
+		ifdown "$sec" >/dev/null 2>&1 || true
+		uci -q delete "network.${sec}"
+		fw_zone_del_net "$FW_WAN_ZONE" "$sec"
+		[ "$nomwan" != "1" ] && mwan_cfg_del "$sec"
+	done
+	for sec in $(uci -q show network | sed -n 's/^network\.\(macvlandev_[^.=]*\)=device$/\1/p'); do
+		uci -q delete "network.${sec}"
+	done
+}
+
+save_or_load_parent() {
+	local slot="$1" ifc="$2" cur_proto u p d v6 mtu
+	cur_proto=$(uci -q get "network.${ifc}.proto")
+	u=$(uci -q get "network.${ifc}.username")
+	p=$(uci -q get "network.${ifc}.password")
+	d=$(uci -q get "network.${ifc}.device")
+	[ -n "$d" ] || d=$(uci -q get "network.${ifc}.ifname")
+	v6=$(uci -q get "network.${ifc}.ipv6")
+	mtu=$(uci -q get "network.${ifc}.mtu")
+
+	uci set "syncdial.config.saved_${slot}_if=${ifc}"
+	if [ "$cur_proto" = "pppoe" ] && [ -n "$u" ]; then
+		uci set "syncdial.config.saved_${slot}_user=${u}"
+		uci set "syncdial.config.saved_${slot}_pass=${p}"
+		[ -n "$d" ] && uci set "syncdial.config.saved_${slot}_dev=${d}"
+		[ -n "$v6" ] && uci set "syncdial.config.saved_${slot}_ipv6=${v6}"
+		[ -n "$mtu" ] && uci set "syncdial.config.saved_${slot}_mtu=${mtu}"
+	fi
+
+	[ -n "$u" ] || u=$(uci -q get "syncdial.config.saved_${slot}_user")
+	[ -n "$p" ] || p=$(uci -q get "syncdial.config.saved_${slot}_pass")
+	[ -n "$d" ] || d=$(uci -q get "syncdial.config.saved_${slot}_dev")
+	[ -n "$v6" ] || v6=$(uci -q get "syncdial.config.saved_${slot}_ipv6")
+	[ -n "$mtu" ] || mtu=$(uci -q get "syncdial.config.saved_${slot}_mtu")
+
+	eval "P_${slot}_USER=\$u"
+	eval "P_${slot}_PASS=\$p"
+	eval "P_${slot}_DEV=\$d"
+	eval "P_${slot}_IPV6=\$v6"
+	eval "P_${slot}_MTU=\$mtu"
+}
+
+restore_parent_pppoe() {
+	local slot="$1" ifc="$2" u p d
+	[ -n "$ifc" ] || ifc=$(uci -q get "syncdial.config.saved_${slot}_if")
+	[ -n "$ifc" ] && uci -q get "network.${ifc}" >/dev/null || return 0
+	u=$(uci -q get "network.${ifc}.username")
+	p=$(uci -q get "network.${ifc}.password")
+	d=$(uci -q get "network.${ifc}.device")
+	[ -n "$u" ] || u=$(uci -q get "syncdial.config.saved_${slot}_user")
+	[ -n "$p" ] || p=$(uci -q get "syncdial.config.saved_${slot}_pass")
+	[ -n "$d" ] || d=$(uci -q get "syncdial.config.saved_${slot}_dev")
+
+	uci set "network.${ifc}.proto=pppoe"
+	[ -n "$d" ] && uci set "network.${ifc}.device=${d}"
+	[ -n "$u" ] && uci set "network.${ifc}.username=${u}"
+	[ -n "$p" ] && uci set "network.${ifc}.password=${p}"
+	uci -q delete "network.${ifc}.disabled"
+	if [ "$slot" = "1" ] && uci -q get network.wan6 >/dev/null; then
+		uci set "network.wan6.device=@${ifc}"
+		fw_zone_add_net "$FW_WAN_ZONE" "wan6"
+	fi
+	fw_zone_add_net "$FW_WAN_ZONE" "$ifc"
+}
+
+add_vwan_session() {
+	local idx="$1" metric="$2" parent_dev="$3" user="$4" pass="$5" bind_phys="$6" v6="$7" mtu="$8"
+	local ifc="vwan${idx}" mv="macvlan${idx}" mac target_dev
+
+	mac=$(printf '%s:%02x' "$MAC_PREFIX" "$((idx & 255))")
+
+	if [ "$bind_phys" = "1" ]; then
+		target_dev="$parent_dev"
+	else
+		uci set "network.macvlandev_${mv}=device"
+		uci set "network.macvlandev_${mv}.name=${mv}"
+		uci set "network.macvlandev_${mv}.type=macvlan"
+		uci set "network.macvlandev_${mv}.ifname=${parent_dev}"
+		uci set "network.macvlandev_${mv}.mode=private"
+		uci set "network.macvlandev_${mv}.macaddr=${mac}"
+		target_dev="$mv"
+	fi
+
+	uci set "network.${ifc}=interface"
+	uci set "network.${ifc}.proto=pppoe"
+	uci set "network.${ifc}.device=${target_dev}"
+	uci set "network.${ifc}.username=${user}"
+	uci set "network.${ifc}.password=${pass}"
+	uci set "network.${ifc}.metric=${metric}"
+	[ "$bind_phys" != "1" ] && uci set "network.${ifc}.macaddr=${mac}"
+	[ -n "$v6" ] && uci set "network.${ifc}.ipv6=${v6}"
+	[ -n "$mtu" ] && uci set "network.${ifc}.mtu=${mtu}"
+
+	fw_zone_add_net "$FW_WAN_ZONE" "$ifc"
+	[ "$nomwan" != "1" ] && mwan_cfg_add "$ifc"
+}
+
+clean_pon_bridge_conflict() {
+	local dev="$1" vid
+	case "$dev" in
+		pon.*)
+			vid="${dev#pon.}"
+			if [ -n "$(uci -q get "network.zte_pon_v${vid}")" ] && \
+			   [ "$(uci -q get "network.zte_pon_v${vid}.ipv6")" = "0" ]; then
+				uci -q delete "network.zte_pon_v${vid}"
+			fi
+			;;
+	esac
+}
+
+config_load syncdial
+config_get_bool enabled config enabled 0
+config_get_bool syncon config syncon 0
+config_get_bool dialchk config dialchk 0
+config_get_bool nomwan config nomwan 0
+config_get dial_type config dial_type '1'
+config_get wanselect config wanselect 'wan'
+config_get wannum config wannum '0'
+config_get_bool bindwan config bindwan 0
+config_get wanselect2 config wanselect2 ''
+config_get wannum2 config wannum2 '0'
+config_get_bool bindwan2 config bindwan2 0
+
+uci set syncdial.config.old_frame='0'
+
+FW_WAN_ZONE=$(find_wan_zone)
+prev_if2=$(uci -q get syncdial.config.saved_2_if)
+
+had_active_pppoe=0
+ip -o link show 2>/dev/null | grep -q "pppoe-" && had_active_pppoe=1
+
+if [ "$had_active_pppoe" = "1" ]; then
+	ifdown "$wanselect" >/dev/null 2>&1 || true
+	for _v in $(uci -q show network | sed -n 's/^network\.\(vwan[0-9][0-9]*\)=interface$/\1/p'); do
+		ifdown "$_v" >/dev/null 2>&1 || true
+	done
+	sleep 10
 fi
 
-###dualdial configuration
-[ "$(uci -q get syncdial.config.dial_type)" = "2" ] && {
+cleanup_vwan_all
 
-	uci set network.$wanselect2.metric=60
+if [ "$enabled" != "1" ]; then
+	sync_cron_watchdog 0
+	restore_parent_pppoe 1 "$wanselect"
+	if [ -n "$prev_if2" ] && [ "$prev_if2" != "$wanselect" ]; then
+		restore_parent_pppoe 2 "$prev_if2"
+	elif [ -n "$wanselect2" ] && [ "$wanselect2" != "$wanselect" ]; then
+		restore_parent_pppoe 2 "$wanselect2"
+	fi
+	if [ "$nomwan" != "1" ]; then
+		mwan_cfg_del "$wanselect"
+		[ -n "$prev_if2" ] && mwan_cfg_del "$prev_if2"
+		[ -n "$wanselect2" ] && mwan_cfg_del "$wanselect2"
+	fi
+	uci commit syncdial
+	uci commit network
+	uci commit firewall
+	[ -f /etc/config/mwan3 ] && uci commit mwan3
+	killall pppconnectcheck 2>/dev/null || true
+	/etc/init.d/network reload
+	/etc/init.d/firewall reload
+	[ -x /etc/init.d/mwan3 ] && /etc/init.d/mwan3 restart 2>/dev/null || true
+	log_msg "Syncdial disabled; restored parent PPPoE interface."
+	exit 0
+fi
+
+if [ "$dial_type" != "2" ] && [ -n "$prev_if2" ] && [ "$prev_if2" != "$wanselect" ]; then
+	restore_parent_pppoe 2 "$prev_if2"
+	[ "$nomwan" != "1" ] && mwan_cfg_del "$prev_if2"
+fi
+
+if [ "$dial_type" = "2" ]; then
+	if [ -z "$wanselect2" ] || [ -z "$wannum2" ]; then
+		log_msg "Dual-line mode requires wanselect2 and wannum2."
+		exit 1
+	fi
+fi
+
+save_or_load_parent 1 "$wanselect"
+if [ -z "${P_1_DEV:-}" ] || [ -z "${P_1_USER:-}" ]; then
+	log_msg "Missing underlying device or PPPoE credentials for ${wanselect}."
+	exit 1
+fi
+clean_pon_bridge_conflict "$P_1_DEV"
+
+if [ "$dial_type" = "2" ]; then
+	save_or_load_parent 2 "$wanselect2"
+	if [ -z "${P_2_DEV:-}" ] || [ -z "${P_2_USER:-}" ]; then
+		log_msg "Missing underlying device or PPPoE credentials for ${wanselect2}."
+		exit 1
+	fi
+	clean_pon_bridge_conflict "$P_2_DEV"
+fi
+
+total_sessions="$wannum"
+[ "$dial_type" = "2" ] && total_sessions=$((wannum + wannum2))
+if [ -e /proc/device-tree/soc/ethernet@19000000/zte,direct-multi-port ] || \
+   [ -d /proc/device-tree/soc/ethernet@19000000/direct-ge-ports ]; then
+	[ "$total_sessions" -gt 5 ] && log_msg "WARNING: ${total_sessions} macvlans > 5 on multi_port_mode; excess sessions or br-lan will miss 8-slot SPA_ONU_MAC hardware offload."
+else
+	[ "$total_sessions" -gt 6 ] && log_msg "WARNING: ${total_sessions} macvlans > 6; excess sessions will fall back from NPU to software flowtable."
+fi
+
+MAC_PREFIX=$(ensure_mac_prefix)
+[ "$nomwan" != "1" ] && mwan_prepare_policy
+
+if [ "$wannum" -gt 0 ]; then
+	uci set "network.${wanselect}.proto=none"
+	uci set "network.${wanselect}.device=${P_1_DEV}"
+	fw_zone_add_net "$FW_WAN_ZONE" "$wanselect"
+	i=1
+	while [ "$i" -le "$wannum" ]; do
+		if [ "$i" -eq 1 ]; then
+			_v6="${P_1_IPV6:-}"
+		else
+			_v6="0"
+		fi
+		add_vwan_session "$i" "$((40 + i))" "$P_1_DEV" "$P_1_USER" "$P_1_PASS" "$bindwan" "$_v6" "${P_1_MTU:-}"
+		i=$((i + 1))
+	done
+	if [ "${P_1_IPV6:-0}" != "0" ] && uci -q get network.wan6 >/dev/null; then
+		uci set "network.wan6.device=@vwan1"
+		fw_zone_add_net "$FW_WAN_ZONE" "wan6"
+	fi
+else
+	restore_parent_pppoe 1 "$wanselect"
+	[ "$nomwan" != "1" ] && mwan_cfg_add "$wanselect"
+fi
+
+if [ "$dial_type" = "2" ]; then
 	if [ "$wannum2" -gt 0 ]; then
-		[ "$old_frame" -eq 1 ] && {
-			uci set network.$wanselect2.proto=none
-			device2=$(uci get network.$wanselect2.device)
-			for i in $(seq 1 $wannum2)
-			do
-				ip link add link $device2 name macvlan$(($wannum+$i)) type macvlan
-				ifconfig macvlan$(($wannum+$i)) hw ether $(echo $(cat /sys/class/net/$device2/address|awk -F ":" '{print $1":"$2":"$3":"$4":"$5":" }')$(echo "" | awk -F ":" '{printf("%X\n", 16+i);}' i=$i))
-				ifconfig macvlan$(($wannum+$i)) up
-			done
-		}
-		[ "$wanselect2" != "$(echo $(uci get syncdial.config.devbackup)| cut -d " " -f1)" ] && \
-			[ "$wanselect2" != "$(echo $(uci get syncdial.config.devbackup)| cut -d " " -f2)" ] && \
-				[ "$old_frame" -eq 0 -a "$nomwan" -ne 1 ] && mwan_cfg_add $wanselect2
-		
-		
-		for i in $(seq 1 $wannum2)
-		do
-			[ "$old_frame" -eq 0 ] && macvlan_dev_add macvlan$(($wannum+$i)) $pppoe_device2
-			if [ "$bindwan2" != "" -a "$bindwan2" == "1" ]; then
-				pppoe_if_add vwan$(($wannum+$i)) $((60+$i)) $pppoe_device2 $pppoe_user2 $pppoe_password2 
-			else
-				pppoe_if_add vwan$(($wannum+$i)) $((60+$i)) macvlan$(($wannum+$i)) $pppoe_user2 $pppoe_password2 
-			fi
-			[ "$nomwan" -ne 1 ] && mwan_cfg_add vwan$(($wannum+$i)) $((60+$i)) 
+		uci set "network.${wanselect2}.proto=none"
+		uci set "network.${wanselect2}.device=${P_2_DEV}"
+		fw_zone_add_net "$FW_WAN_ZONE" "$wanselect2"
+		i=1
+		while [ "$i" -le "$wannum2" ]; do
+			idx=$((wannum + i))
+			add_vwan_session "$idx" "$((60 + i))" "$P_2_DEV" "$P_2_USER" "$P_2_PASS" "$bindwan2" "0" "${P_2_MTU:-}"
+			i=$((i + 1))
 		done
 	else
-		[ "$nomwan" -ne 1 ] && mwan_cfg_add $wanselect2
+		restore_parent_pppoe 2 "$wanselect2"
+		[ "$nomwan" != "1" ] && mwan_cfg_add "$wanselect2"
 	fi
-}
+fi
 
-orig_firewall_add
-apply_cfg
+if [ "$(uci -q get flowproxy.global.traffic_mark)" = "0x666" ]; then
+	uci set flowproxy.global.traffic_mark='0x10000'
+	uci commit flowproxy
+fi
 
-return 0
+uci commit syncdial
+uci commit network
+uci commit firewall
+[ -f /etc/config/mwan3 ] && uci commit mwan3
+[ "$dialchk" = "1" ] && sync_cron_watchdog 1 || sync_cron_watchdog 0
+
+killall pppconnectcheck 2>/dev/null || true
+/etc/init.d/firewall reload
+/etc/init.d/network reload
+
+if [ "$syncon" != "1" ] && [ "$total_sessions" -gt 1 ]; then
+	sleep $(( (total_sessions - 1) * 6 + 2 ))
+fi
+
+[ -x /usr/libexec/zx279133-wan-ports ] && /usr/libexec/zx279133-wan-ports >/dev/null 2>&1 || true
+[ -x /etc/init.d/mwan3 ] && /etc/init.d/mwan3 restart 2>/dev/null || true
+
+log_msg "Applied NPU multi-dial configuration (${total_sessions} sessions, syncon=${syncon})."
+exit 0

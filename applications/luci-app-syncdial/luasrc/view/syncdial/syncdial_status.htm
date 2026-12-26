@@ -2,16 +2,26 @@
 XHR.poll(3, '<%=luci.dispatcher.build_url("admin", "network", "syncdial", "status")%>', null,
 	function(x, data) {
 		var tb = document.getElementById('syncdial_status');
-		if (data && tb) {
-			tb.innerHTML = '<b><%:当前在线接口数量：%> ' + data.num_online + '</b>';
+		if (!data || !tb) return;
+		var html = '';
+		if (!data.enabled) {
+			html = '<b>多拨状态：</b>未启用（当前为单线 WAN 模式）';
+		} else {
+			html = '<b>在线多拨接口：</b>' + data.num_online + ' / ' + data.target + ' 路';
+			if (data.busy) {
+				html += ' <span style="color:#d97706;">（正在等待局端销账并错峰拨号中...）</span>';
+			}
+			if (data.ip_summary && data.ip_summary.length > 0) {
+				html += '<br/><b>各路公网 IPv4：</b><code>' + data.ip_summary + '</code>';
+			}
+			html += '<br/><b>NPU 硬件加速：</b>活跃硬件卸载流 <b>' + (data.npu_flows || 0) + '</b> 条';
 		}
+		tb.innerHTML = html;
 	}
 );
-//]]>
-</script>
-<style>.mar-10 {margin-left: 50px; margin-right: 10px;}</style>
+//]]></script>
 <fieldset class="cbi-section">
-	<p id="syncdial_status">
+	<div id="syncdial_status" style="padding:8px 12px; line-height:1.7;">
 		<em><%:Collecting data...%></em>
-	</p>
+	</div>
 </fieldset>

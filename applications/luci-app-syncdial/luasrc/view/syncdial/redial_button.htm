@@ -1,17 +1,18 @@
 <%+cbi/valueheader%>
-<script type="text/javascript" src="<%=resource%>/cbi.js?v=git-17.110.13538-6360059"></script>
 <script type="text/javascript">//<![CDATA[
-
-	function do_macvlan_redial()
-	{
-		XHR.get('<%=luci.dispatcher.build_url("admin", "network", "macvlan_redial")%>', null,
-			function(x, st)
-			{
-				window.location.href='<%=luci.dispatcher.build_url("admin", "network", "network")%>';
-			}
-		);
-	}
+function do_macvlan_redial(btn) {
+	var tip = document.getElementById('syncdial_redial_tip');
+	if (btn) btn.disabled = true;
+	if (tip) tip.innerHTML = '已下发 PADT 销账并启动错峰重拨，约 25~35 秒恢复双路在线...';
+	XHR.get('<%=luci.dispatcher.build_url("admin", "network", "macvlan_redial")%>', null,
+		function(x, st) {
+			setTimeout(function() {
+				if (btn) btn.disabled = false;
+			}, 15000);
+		}
+	);
+}
 //]]></script>
-
-<input class="btn cbi-button cbi-button-save" id="cbi-macvlan_rediag-<%=section%>-action" type="button" value="重新拨号" onclick="do_macvlan_redial()" />
+<input class="btn cbi-button cbi-button-apply" type="button" value="安全错峰重拨" onclick="do_macvlan_redial(this)" />
+<span id="syncdial_redial_tip" style="margin-left:10px; color:#555;"></span>
 <%+cbi/valuefooter%>

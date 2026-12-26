@@ -1,0 +1,64 @@
+#!/bin/sh
+. /lib/functions.sh
+
+[ -f /etc/config/syncdial ] || exit 0
+FORCE_REDIAL=0
+[ "${1:-}" = "--force" ] && FORCE_REDIAL=1
+
+config_load syncdial
+config_get_bool enabled config enabled 0
+config_get_bool syncon config syncon 0
+config_get_bool dialchk config dialchk 0
+config_get dial_type config dial_type '1'
+config_get dialnum config dialnum '2'
+config_get dialnum2 config dialnum2 '0'
+config_get dialwait config dialwait '25'
+
+[ "$enabled" = "1" ] || exit 0
+if [ "$FORCE_REDIAL" != "1" ] && [ "$dialchk" != "1" ]; then
+	exit 0
+fi
+
+case "$dialwait" in ''|*[!0-9]*) dialwait=25 ;; esac
+[ "$dialwait" -lt 10 ] && dialwait=10
+
+min_online="$dialnum"
+if [ "$dial_type" = "2" ] && [ -n "$dialnum2" ]; then
+	min_online=$((dialnum + dialnum2))
+fi
+
+[ -d /var/lock/genwancfg.lock ] && exit 0
+
+LOCKDIR="/var/lock/pppconnectcheck.lock"
+if ! mkdir "$LOCKDIR" 2>/dev/null; then
+	exit 0
+fi
+trap 'rmdir "$LOCKDIR" 2>/dev/null || true' EXIT INT TERM
+
+count_online() {
+	ip -o -4 addr show 2>/dev/null | grep -c "pppoe-vwan"
+}
+
+if [ "$FORCE_REDIAL" != "1" ]; then
+	sleep 15
+	online=$(count_online || true)
+	if [ "${online:-0}" -ge "$min_online" ]; then
+		exit 0
+	fi
+	logger -t syncdial "Online vwan count (${online:-0}) < threshold (${min_online}); redialing after ${dialwait}s."
+else
+	logger -t syncdial "Manual redial requested from LuCI; tearing down vwan sessions cleanly and waiting ${dialwait}s."
+fi
+
+vwans=$(uci -q show network | sed -n 's/^network\.\(vwan[0-9][0-9]*\)=interface$/\1/p')
+for ifc in $vwans; do
+	ifdown "$ifc" >/dev/null 2>&1 || true
+done
+
+sleep "$dialwait"
+
+for ifc in $vwans; do
+	ifup "$ifc" >/dev/null 2>&1 &
+done
+wait
+exit 0

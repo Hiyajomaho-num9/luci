@@ -6,11 +6,11 @@
 
 include $(TOPDIR)/rules.mk
 
-LUCI_TITLE:=Virtual WAN config generator
+LUCI_TITLE:=Virtual WAN config generator (ZTE NPU hardware offload compatible)
 LUCI_DEPENDS:=+luci-compat +kmod-macvlan +luci-app-mwan3
 
-PKG_VERSION:=2.0
-PKG_RELEASE:=25
+PKG_VERSION:=2.1
+PKG_RELEASE:=1
 
 include ../../luci.mk
 

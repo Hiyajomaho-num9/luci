@@ -1,0 +1,16 @@
+#!/bin/sh /etc/rc.common
+
+START=96
+USE_PROCD=1
+
+start_service() {
+	return 0
+}
+
+reload_service() {
+	/bin/genwancfg >/dev/null 2>&1 &
+}
+
+service_triggers() {
+	procd_add_reload_trigger "syncdial"
+}
